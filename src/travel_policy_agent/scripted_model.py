@@ -2,12 +2,12 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from .agent_models import AgentError, ModelContext
+from .agent_models import AgentError, ModelContext, ModelMode
 
 
 class ModelAdapter(Protocol):
     @property
-    def mode(self) -> Literal["offline_scripted"]: ...
+    def mode(self) -> ModelMode: ...
 
     async def extract(self, context: ModelContext) -> str: ...
 

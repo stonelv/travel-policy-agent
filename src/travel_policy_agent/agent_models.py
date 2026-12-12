@@ -17,6 +17,8 @@ from .models import (
     TripRequest,
 )
 
+ModelMode = Literal["offline_scripted", "azure_openai", "true_sota"]
+
 
 class TripDraft(Contract):
     origin: City | None = None
@@ -67,9 +69,11 @@ class ToolObservation(Contract):
     quotes: tuple[FlightQuote | HotelQuote, ...] = ()
     evidence: tuple[PolicyEvidence, ...] = ()
     retrieval_status: Literal["found", "no_match", "unavailable"] | None = None
+    arguments: dict[str, JsonValue] = {}
 
 
 class ModelContext(Contract):
+    run_id: Identifier | None = None
     messages: tuple[UserMessage, ...]
     draft: TripDraft
     request: TripRequest | None
@@ -148,7 +152,7 @@ RunStatus = Literal[
 class RunResult(Contract):
     run_id: Identifier
     revision: int
-    mode: Literal["offline_scripted"] = "offline_scripted"
+    mode: ModelMode = "offline_scripted"
     status: RunStatus
     draft: TripDraft
     request: TripRequest | None = None

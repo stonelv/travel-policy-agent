@@ -5,6 +5,7 @@ description = "Simulated travel planning with deterministic rules and an offline
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.28,<1",
     "langgraph>=1,<2",
     "langsmith>=0.16,<1",
     "pydantic>=2.12,<3",
@@ -17,6 +18,9 @@ dev = ["pytest>=8,<10", "ruff>=0.14,<1", "mypy>=1.18,<2"]
 travel-policy-agent = "travel_policy_agent.demo:main"
 travel-agent-demo = "travel_policy_agent.agent_demo:main"
 travel-guidance-demo = "travel_policy_agent.guidance_demo:main"
+travel-agent-eval = "travel_policy_agent.evaluation:main"
+travel-azure-probe = "travel_policy_agent.azure_probe:main"
+travel-sota-probe = "travel_policy_agent.truesota_probe:main"
 
 [build-system]
 requires = ["uv_build>=0.9.7,<0.10.0"]

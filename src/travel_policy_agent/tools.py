@@ -84,6 +84,7 @@ class ReadOnlyTools:
                 scope="policy",
                 evidence=result.clauses,
                 retrieval_status=result.status,
+                arguments=call.arguments,
             )
         if isinstance(arguments, FlightSearch):
             if scope not in ("outbound", "return"):
@@ -96,7 +97,11 @@ class ReadOnlyTools:
                 and as_of < quote.expires_at
             )
             return ToolObservation(
-                call_id=call.call_id, name="search_flights", scope=scope, quotes=flights
+                call_id=call.call_id,
+                name="search_flights",
+                scope=scope,
+                quotes=flights,
+                arguments=call.arguments,
             )
         hotels = tuple(
             quote
@@ -106,5 +111,9 @@ class ReadOnlyTools:
             and as_of < quote.expires_at
         )
         return ToolObservation(
-            call_id=call.call_id, name="search_hotels", scope="hotel", quotes=hotels
+            call_id=call.call_id,
+            name="search_hotels",
+            scope="hotel",
+            quotes=hotels,
+            arguments=call.arguments,
         )

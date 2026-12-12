@@ -70,10 +70,8 @@ class AgentSession:
     ) -> None:
         if as_of.tzinfo is None or as_of.utcoffset() is None:
             raise AgentError("INVALID_TIME", "as_of must include a timezone.")
-        if model.mode != "offline_scripted":
-            raise AgentError(
-                "UNSUPPORTED_MODE", "Only explicit offline_scripted mode is supported."
-            )
+        if model.mode not in ("offline_scripted", "azure_openai", "true_sota"):
+            raise AgentError("UNSUPPORTED_MODE", "An explicit supported model mode is required.")
         self.model = model
         self.knowledge = knowledge
         self.tools = ReadOnlyTools(
@@ -83,7 +81,9 @@ class AgentSession:
         self.as_of = as_of
         self.limits = limits if limits is not None else Limits()
         self._lock = asyncio.Lock()
-        self._current = RunState(run_id=uuid4().hex, revision=0, status="NEW", draft=TripDraft())
+        self._current = RunState(
+            run_id=uuid4().hex, revision=0, status="NEW", draft=TripDraft(), mode=model.mode
+        )
         graph = StateGraph(GraphState)
         graph.add_node("extract", self._extract)
         graph.add_node("decide", self._decide)
@@ -110,6 +110,7 @@ class AgentSession:
 
     def _context(self, run: RunState) -> ModelContext:
         return ModelContext(
+            run_id=run.run_id,
             messages=run.messages,
             draft=run.draft,
             request=run.request,

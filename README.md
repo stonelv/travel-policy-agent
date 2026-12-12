@@ -2,7 +2,7 @@
 
 商旅行程规划与合规审批助手，目标技术栈为 Python + FastAPI + LangGraph。
 
-**当前阶段：M2，离线政策检索、带引用的合规建议与用户选择。尚未接入真实模型、HTTP API、持久化、审批或订单。**
+**当前阶段：M2.5。已实现 TrueSOTA Responses、Azure Chat Completions 适配器与评测框架。TrueSOTA 的 `gpt-6-sol` 基础探测已由用户在终端验证成功；JSON 提取、工具调用及完整 Agent 的真实效果尚未验证。尚无 HTTP API、持久化、审批或订单。**
 
 所有政策、身份、报价与行程均为合成数据，不包含公司资料，不对接真实航班、酒店或支付。合规结果不等于审批通过，更不代表可以出票。
 
@@ -22,6 +22,10 @@
 - 本地中英文词项政策检索，按服务端政策版本、员工范围与有效期过滤。
 - 将检索条款提供给模型适配器；验证模型引用，复用 M0 规则生成可追溯的合规建议。
 - 对可选方案按总价排序；用户选择时重新检查报价、政策和结果版本。
+- Azure deployment Chat Completions 适配器：JSON 需求提取、原生 Function Calling、版本化 Prompt、用量记录与显式调用预算。
+- TrueSOTA Responses 适配器：独立凭据、原生工具结果回传、按 run 隔离的加密推理续接；保留 Azure 入口，不自动切换提供方。
+- 30 条版本化合成任务（10 条开发、20 条保留），离线回放与真实评测分开标识。
+- 默认只运行离线测试的 GitHub Actions 配置；尚未验证本次配置在 GitHub 上的运行结果。
 
 ## 快速开始：M0 规则演示
 
@@ -109,7 +113,7 @@ uv run --locked travel-agent-demo --scenario no-results
 - 只对适配器显式报告的暂时性模型错误重试一次，重试计入模型预算；非法输出和工具参数不自动重试。
 - 模型和工具适配器为异步接口，必须协作让出事件循环，不能在接口中直接执行阻塞 I/O。当前超时控制不宣称能强制中断任意阻塞 Python 代码。
 - 只有 `NEW` / `NEEDS_INPUT` 接受消息；结束或失败后需新建会话。并发推进同一会话明确报 `RUN_BUSY`。
-- 不启用真实模型或自动降级。LangGraph 引入的 LangSmith tracing 在执行上下文中显式关闭，即使宿主环境开启了 tracing。
+- M0/M1/M2 演示不启用真实模型；M2.5 的真实调用需显式授权，失败不降级为脚本。LangGraph 引入的 LangSmith tracing 在执行上下文中显式关闭，即使宿主环境开启了 tracing。
 - 这些机制测试不是语言理解准确率、真实供应商接入测试或生产授权认证。
 
 ## M2：带依据的合规建议与选择
@@ -146,7 +150,8 @@ M0 和 M1 命令保留原行为。M2 由服务端显式提供 `PolicyKnowledge` 
 7. 根据通过、失败或未知的检查生成模板化解释；金额比较不交给模型。
 
 这里实现的是**离线检索增强的结构化建议流程**：检索、引用核对与规则执行是真实代码，
-但提取、动作和引用选择仍由脚本模拟。尚无真实 LLM 生成、向量检索、PDF 解析或通用政策问答。
+在上述演示中，提取、动作和引用选择仍由脚本模拟。M2.5 提供真实模型适配接口但尚未实际调用；
+尚无向量检索、PDF 解析或通用政策问答。
 
 当前政策条款从合成规则生成，引用必须与同版本规则的标准文本及元数据一致。
 这不是通用文本蕴含判断；任意改写或冲突文本会明确失败，而不会被当成等价政策。
@@ -176,6 +181,211 @@ Python 接口为 `await session.select(candidate_id, revision=..., as_of=...)`�
 需要重新发起任务。选择不调用模型，同一会话只能成功选择一次。
 会话仍仅在内存中，尚无 HTTP 身份认证、审批权限或重启恢复。
 
+## M2.5：远程模型适配器与可复现评测
+
+### 当前接入：TrueSOTA Responses
+
+使用 Responses 协议。经用户确认，本项目的 API base URL 为
+`https://true-sota.com/v1`，最终请求地址为 `https://true-sota.com/v1/responses`，
+**不是 Azure 的 Chat Completions 路由**。不要直接套用
+[Codex 配置示例](https://true-sota.com/true-sota-docs/zh/install/openai-codex)中的站点根地址。
+允许 base URL 末尾带 `/`，但缺少 `/v1` 或误填完整 `/v1/responses` 会在本地被拒绝；
+不会在失败后自动换路径、换模型或回退到 Azure。
+
+当前配置示例使用已通过基础探测的 `gpt-6-sol`；模型 ID 由环境变量显式指定。
+TrueSOTA 是第三方网关，返回的模型 ID 是网关声明，并不能独立证明底层模型身份。
+只发送合成任务和虚构政策，不发送公司代码、公司凭据、简历或客户数据。
+
+在项目目录、同一个本机终端中**逐条**设置：
+
+```bash
+export TRUE_SOTA_BASE_URL='https://true-sota.com/v1'
+```
+
+```bash
+export TRUE_SOTA_MODEL='gpt-6-sol'
+```
+
+```bash
+read -rs TRUE_SOTA_API_KEY && export TRUE_SOTA_API_KEY
+```
+
+最后一条执行后粘贴 **TrueSOTA 自己签发的 Key** 并回车，输入不回显。
+程序不读取 `OPENAI_API_KEY` 或 `AZURE_OPENAI_API_KEY` 作为替代，不混用密钥。
+变量模板见 [.env.example](.env.example)，仍不自动加载 `.env`。
+第三方网关凭据与企业 Azure 凭据必须分开管理。
+
+授权后用短命令进行一次最小探测：
+
+```bash
+uv run --locked travel-sota-probe --allow-live
+```
+
+固定一次请求、最多 128 个 output tokens，不重试，不设置美元费用上限，
+不编造未知单价。仅输出请求模型、网关返回模型、实际 token 用量与结束原因。
+`length` 表示小输出预算耗尽，不等于完整 Agent 流程已经通过。
+
+2026-12-12 手动验证记录（用户终端结果）：请求与返回模型均为 `gpt-6-sol`，
+`finish_reason` 为 `stop`，网关报告输入 4389、输出 6 个 token。
+这仅验证基础 Responses 请求，不是完整任务的成功率或费用测算，也不是对底层模型身份的独立核验。
+此前 `gpt-6-luna` 曾返回 503，具体原因未确认；不会自动替换模型或隐藏失败。
+开发期间的自动化检查仍只使用离线数据和 Mock，不调用收费服务。
+
+若返回 404，不要只凭状态码认定路径或模型错误，也不要反复生成。
+先尝试一次只读的标准模型列表查询：
+
+```bash
+uv run --locked travel-sota-probe --list-models --allow-live
+```
+
+只发送 `GET /v1/models`，不发送生成请求或自动重试；输出模型 ID 列表、
+数量和 `requested_model_listed`，不输出其余服务端元数据。
+列表包含所选模型，不等于该 Key 一定有 Responses 调用权限；
+列表不包含它，也不独立证明模型不存在，网关可能不提供完整列表。
+用户已成功查询模型列表，且不同 Key 分组返回的模型不同；
+若查询失败，应结合后台请求日志和 Key 分组排查。
+
+探测错误现提供固定脱敏分类：`MODEL_UNAVAILABLE`、`NO_ROUTE_FOR_KEY`、
+`ENDPOINT_UNAVAILABLE`、`AUTHENTICATION`、`NON_JSON_ERROR` 或 `UNCLASSIFIED`。
+只在本机识别响应特征，不打印原始错误消息或任意服务端错误码。
+通用 `not_found` 不被武断归类为路径错误；分类只是线索，不是对后台配置的独立验证。
+
+完整任务评测继续要求显式预算，授权并确认 **TrueSOTA 的实际单价** 后运行：
+
+```bash
+uv run --locked travel-agent-eval \
+  --mode true_sota --allow-live --split dev --limit 1 \
+  --max-requests "$MAX_REQUESTS" --max-cost-usd "$MAX_COST_USD" \
+  --input-usd-per-million "$INPUT_USD_PER_MILLION" \
+  --output-usd-per-million "$OUTPUT_USD_PER_MILLION" \
+  --output reports/truesota-smoke.json
+```
+
+费用估计不能直接套用 OpenAI 官网价格；套餐、倍率和缓存计费可能使网关账单不同。
+报告标记 `true_sota` 或 `true_sota_mock`，同时区分请求模型与实际返回模型；
+Mock 报告的真实模型分数仍为 null。
+后续计划先运行一条完整任务，验证提取、原生工具调用、引用与规则检查，再扩大开发集。
+“仅限制请求数、金额不设上限且费用记为未知”的评测模式尚未实现；
+当前完整评测命令仍必须提供请求上限、预估费用上限和两项单价。
+
+Responses 使用 `input`、`max_output_tokens`、JSON `text.format` 和原生函数 schema；
+工具输出以 `function_call_output` 回传，使用原始 `call_id`。
+请求设置 `store: false` 并请求 `reasoning.encrypted_content`，按 run ID 在内存中保存
+原始工具调用与加密推理条目，确保多轮续接、隔离不同会话，完成时清除续接状态。
+续接大小受上下文字节上限约束，状态数量受模型请求预算约束；
+不把推理内容写入评测报告，也不依赖服务端 `previous_response_id` 存储。
+`store: false` 是协议请求，不是对第三方数据保留政策的保证。
+
+若服务返回推理条目却不提供加密续接数据、拒绝工具调用或 JSON 模式，
+程序明确失败，不伪装为已支持。基础非流式请求已验证，JSON 模式、
+工具调用和加密续接仍只有 Mock 验证，需后续完整任务烟测确认。
+
+### 默认离线，不产生模型费用
+
+```bash
+# 开发集：10 条；输出 JSON 报告
+uv run --locked travel-agent-eval
+
+# 所有 30 条：仅验证回放、工作流与评分逻辑
+uv run --locked travel-agent-eval --split all --output reports/offline.json
+```
+
+报告路径必须是新的 `.json` 文件，不覆盖已有报告；`reports/` 已被 Git 忽略。
+离线模式不读取 Azure 密钥、不创建网络模型客户端。`--limit N` 可限制任务数，
+`--split dev|holdout|all` 可选数据分组。存在失败任务时命令以退出码 1 结束。
+
+- `mode: "offline_fixture"`：固定响应验证编排与评分器，不测试模型理解能力。
+- `fixture_match_rate`：脚本回放符合标签的比例，**不是模型准确率**。
+- `model_quality_evaluated: false`，`task_success_rate: null`：尚未进行真实模型评估。
+- Mock HTTP 测试报告为 `azure_mock`，同样不生成真实模型质量分数。
+
+任务包括中英文完整需求、多轮澄清、不需要酒店、无报价、超出预算、政策缺失及用户输入中的越权指令。
+它们使用同一组合成城市/日期，主要验证接入和工程边界；不是覆盖真实业务分布的独立基准。
+期望标签只进入评分器，不传给真实模型。保留集尚未用于真实模型调参；
+若据其结果调整 Prompt，后续验收必须补充新的独立样本。
+
+### Azure 请求协议与共有边界
+
+- 使用 Azure **deployment 风格的 Chat Completions URL**，不自动改写成 Responses 或 `/openai/v1/`。
+  变量名见 [环境变量模板](.env.example)。模板没有真实资源地址或密钥，程序**不会自动加载 `.env`**；
+  由本机环境注入变量，勿将密钥发到对话、终端历史、报告或仓库。
+- `extract-v1` 使用 JSON mode，并以 Pydantic 验证字段补丁；JSON mode 只保证 JSON，不保证满足 schema。
+- `decide-v1` 使用原生函数调用，提供只读查询及专用 `finish` 函数；
+  工具观察记录保留原始参数，重建 assistant/tool 消息。拒绝混合查询和结束、拒答、截断、非法输出和缺失用量。
+- 使用 `max_completion_tokens`，不发送 `temperature`；**实际部署是否支持这些参数仍需授权后的烟测确认**。
+- 单次请求默认上限为 48000 UTF-8 字节，输出上限为 1500 completion tokens。
+  字节上限不是精确的 tokenizer 上下文限额；超限明确失败，不偷偷截断。
+- HTTPX 异步调用，不跟随重定向、不读取代理环境、不自动重试。
+  429、5xx、传输故障及超时交由 Agent 的一次重试预算处理；其他错误不回退为离线成功。
+- 构造适配器须显式 `allow_live=True`，测试仅允许 `httpx.MockTransport` 绕过此门槛。
+  不启用 LangSmith 外发；业务服务端继续控制政策、身份、报价与候选来源。
+
+### 保留的 Azure 单次连接探测（需要授权，会产生费用）
+
+已在当前终端设置 Azure 地址和密钥、并确认资源使用授权后，可用短命令代替粘贴多行脚本：
+
+```bash
+uv run --locked travel-azure-probe --allow-live
+```
+
+固定只发送一次 `Reply OK.` 请求，最多 128 个 completion tokens，不重试、不跟随重定向。
+输出仅含服务返回的模型 ID、token 用量和结束原因，不打印资源地址、密钥或完整响应。
+`length` 表示触及本次的小输出上限，不代表连接失败，也不证明完整 Agent 流程可用。
+失败会明确报错并以非零状态退出。省略 `--allow-live` 时不发送请求。
+
+这条探测命令用于单价未知时确认连接和实际模型，**没有美元费用上限，不报告虚构费用**；
+仅以一次请求和固定输出上限限制规模。它不是完整任务评测，不修改下面评测命令的预算要求。
+
+#### HTTP 403 排查
+
+403 不能单独证明密钥错误或模型不支持。探测器只在本机检查已知错误特征，
+输出固定分类与建议，**不输出服务返回的原始错误消息、内部地址或密钥**：
+
+- `NETWORK_POLICY`：响应提示网络策略限制。由管理员核对资源 Networking、
+  客户端出口 IP 白名单、获准使用的 VPN/内网及私有终结点 DNS。
+- `KEY_AUTH_DISABLED`：响应提示禁用 API Key 认证；当前探测器仅支持 API Key，
+  应与管理员确认获准的认证方式，不要自行放宽资源策略。
+- `RESOURCE_BLOCKED`：响应提示资源暂时被阻止，由资源管理员联系 Azure 支持。
+- `UNCLASSIFIED`：响应没有可识别的特征，仍是失败，不代表已确定原因；请管理员排查。
+
+分类只提供线索，不是对资源配置的独立验证。不要反复重试 403、关闭防火墙或公开私有资源。
+当前客户端使用 `trust_env=False`，不会读取 `HTTP_PROXY` / `HTTPS_PROXY`；
+若公司必须经过受信代理，应先确认访问方案，再显式适配，不自动转发凭据给环境代理。
+参考 [Azure 官方 HTTP 错误排查](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/troubleshoot-errors)。
+
+### 保留的 Azure 真实评测入口
+
+本轮没有发送真实请求，也没有模型质量或费用成果。后续须先确认资源使用权限、
+准确部署信息、合成数据外发许可和费用预算，并人工复核任务标签。
+配置 `AZURE_OPENAI_CHAT_COMPLETIONS_URL`、`AZURE_OPENAI_API_KEY` 后，
+以下命令还要求显式填写请求数、费用上限以及该部署的输入/输出单价（美元/百万 token）：
+
+```bash
+# 仅为后续授权运行的命令模板；本轮未执行。
+uv run --locked travel-agent-eval \
+  --mode azure_openai --allow-live --split dev --limit 1 \
+  --max-requests "$MAX_REQUESTS" --max-cost-usd "$MAX_COST_USD" \
+  --input-usd-per-million "$INPUT_USD_PER_MILLION" \
+  --output-usd-per-million "$OUTPUT_USD_PER_MILLION" \
+  --output reports/azure-smoke.json
+```
+
+先做一条开发任务的烟测，再扩展开发集；不要一开始就运行保留集。
+这里的预算是**本地预估保护，不是 Azure 账单硬上限**：
+请求前用完整载荷字节数加固定开销估算输入额度，并预留最大输出额度；
+响应后按实际 `usage` 和用户单价结算。超时、失败或取消导致用量不明时保留预留额度。
+实际用量可能超出估计，检测后停止继续调用；还需资源侧账务监控。
+输出 token 用量包含服务返回的 completion 计数，但不细分缓存、推理或不同计价等级。
+
+报告记录任务结果/失败分类、字段提取结果、各次请求的 Prompt 版本与哈希、
+实际返回模型 ID、用量、费用估计、耗时中位数/P95、数据集版本与规范化内容哈希、
+代码内容哈希、Git 提交及工作区是否有修改。安装的 wheel 不依赖 Git，可用代码哈希追溯。
+失败和超时保留在样本数与耗时中；未知用量单独计数，不假装为零。
+报告不保存完整消息、API 响应、密钥或资源地址。
+
+真实模式的 `task_success_rate` 是该小样本中**字段与状态匹配、程序校验通过**的任务成功率，
+不是通用语言能力、自由文本语义支撑率或生产稳定性指标。引用语义与失败原因仍需人工分析。
+
 ## 验证
 
 ```bash
@@ -193,16 +403,21 @@ M1 测试覆盖完整/多轮输入、工具结果反馈、未知工具与越界�
 M2 测试覆盖中英文检索排序、适用范围与版本过滤、缺失/伪造/冲突引用、政策文本夹带指令、
 精确超标、无依据不推荐、用户选择、并发重复选择及报价/政策变化后的再次校验。
 
+M2.5 使用 MockTransport 验证 JSON 提取、原生工具消息、结束协议、Azure 错误、
+暂时性重试、取消、凭据脱敏、上下文/请求/成本预算和用量记录；
+验证全部 30 条离线任务、失败分母、标签隔离及禁止虚报真实模型分数。
+
 这些测试只验证离线程序机制，不能证明自然语言理解、模型质量或真实业务可靠性。
 
-### 最近验证：2026-12-12
+### 最近验证：M2.5（离线）
 
-- Python 3.12：222 个测试通过（M0 77 个，M1 76 个，M2 69 个）。
+- Python 3.12：331 个测试通过，包括 Azure 回归、TrueSOTA Responses、模型列表及探测错误分类。
 - Ruff lint / format、mypy 严格类型检查通过。
 - wheel 与源代码分发包构建通过。
 - 独立环境安装 wheel 后，命令行与模块两个入口输出一致，均能加载打包数据；示例结果为 250000 分、2 晚、合规。
 - M1 的完整需求、多轮澄清、无报价三个演示均已从安装后的 wheel 验证；M0 命令仍正常运行。
 - M2 的建议、超标、缺少依据、用户选择四个演示均已从独立环境安装的 wheel 验证；同时复查了 M0/M1 命令兼容性。
+- M2.5 的 30 条离线任务均已从独立安装的 wheel 验证，Prompt 与数据可正确加载，模型质量分数仍为 null；自动化验证不发送真实模型请求。
 
 ## 模块
 
@@ -217,6 +432,15 @@ src/travel_policy_agent/
   agent_models.py Agent 状态、动作、错误与预算契约
   tools.py        只读查询、参数 schema 与行程范围控制
   scripted_model.py 离线脚本适配器与模型接口
+  model_runtime.py 共享异步调用、预算、规范化与脱敏用量记录
+  azure_model.py   Azure 配置、deployment 路由及 API Key 认证
+  truesota_model.py TrueSOTA Responses、Bearer 认证及逐 run 续接
+  probe.py        单次探测的共有 HTTP 边界
+  azure_probe.py   显式授权的单次连接探测，不估算未知单价
+  truesota_probe.py TrueSOTA 短命令连接探测
+  prompts/        提取与决策 Prompt v1
+  evaluation.py   分组评测、评分、失败分类与 JSON 报告
+  data/evaluation-v1.json 30 条合成任务与期望标签
   agent.py        LangGraph 状态图及有界执行
   agent_demo.py   完整/澄清/无结果三个 M1 演示
   knowledge.py    政策文档、作用域过滤及确定性词项检索
@@ -226,6 +450,9 @@ tests/
   test_m0.py      正常流程、边界及失败场景
   test_m1.py      Agent 多轮、工具、终止及错误场景
   test_m2.py      检索、引用、合规建议与选择校验
+  test_m25.py     Mock Azure 协议、预算及评测真实性
+  test_azure_probe.py 单次探测的授权门槛、请求边界与脱敏
+  test_truesota.py Responses 协议、续接隔离、独立密钥与评测接入
 ```
 
 ## 重要边界
@@ -247,7 +474,13 @@ tests/
 | M0 | 已实现 | 合成数据、类型契约、计价与规则 |
 | M1 | 已实现（离线脚本） | 需求提取协议、多轮澄清、只读工具循环；不代表真实模型效果 |
 | M2 | 已实现（离线脚本） | 词项检索、引用校验、规则支撑的建议与选择 |
-| M3 | 未开始 | FastAPI、持久化、审批、恢复与幂等模拟订单 |
-| M4 | 未开始 | 真实模型评估、CI、Docker 与演示交付 |
+| M2.5 | 适配器/评测框架已实现；真实效果待验证 | TrueSOTA Responses / Azure、原生 Function Calling、Prompt 版本、30 条任务、用量与 Bad Case；离线 CI 配置提前加入 |
+| M3 | 未开始 | 最小 FastAPI、持久化、审批、恢复与幂等模拟订单，不扩展支付业务 |
+| M4 | 未开始 | 授权后的效果报告与失败分析、Docker、演示交付；CI 持续维护 |
 
-已引入 LangGraph；FastAPI 等依赖在对应阶段使用时再引入。当前不会调用真实模型、创建订单或进行任何收费操作。
+后续面向 Coding Agent 岗位，另建代码仓库 RAG + Developer/Reviewer 协作项目：
+代码索引/检索、上下文拼装、补丁生成、隔离测试、有限轮修正及人工确认。
+不在本项目中提前堆叠通用 Multi-Agent 平台；该方向尚未实现。
+
+已引入 LangGraph；FastAPI 等依赖在对应阶段使用时再引入。
+默认命令不调用真实模型；只有显式授权的远程评测或探测会请求收费服务。当前没有创建订单或支付能力。
