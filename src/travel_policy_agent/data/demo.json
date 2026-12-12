@@ -1,0 +1,121 @@
+{
+  "simulated": true,
+  "policy": {
+    "policy_id": "demo-travel-policy",
+    "version": "2027.1",
+    "valid_from": "2027-01-01",
+    "valid_until": "2027-12-31",
+    "employee_grades": ["standard"],
+    "cities": ["BJS", "SHA", "CAN"],
+    "allowed_cabins": ["economy"],
+    "flight_limit_cents": 100000,
+    "hotel_nightly_limit_cents": 50000,
+    "trip_limit_cents": 300000
+  },
+  "catalog": {
+    "flights": [
+      {
+        "quote_id": "flight-out-economy-v1",
+        "version": "v1",
+        "origin": "BJS",
+        "destination": "SHA",
+        "travel_date": "2027-01-12",
+        "cabin": "economy",
+        "price_cents": 80000,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      },
+      {
+        "quote_id": "flight-return-economy-v1",
+        "version": "v1",
+        "origin": "SHA",
+        "destination": "BJS",
+        "travel_date": "2027-01-14",
+        "cabin": "economy",
+        "price_cents": 90000,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      },
+      {
+        "quote_id": "flight-out-expensive-v1",
+        "version": "v1",
+        "origin": "BJS",
+        "destination": "SHA",
+        "travel_date": "2027-01-12",
+        "cabin": "economy",
+        "price_cents": 100001,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      },
+      {
+        "quote_id": "flight-out-business-v1",
+        "version": "v1",
+        "origin": "BJS",
+        "destination": "SHA",
+        "travel_date": "2027-01-12",
+        "cabin": "business",
+        "price_cents": 80000,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      },
+      {
+        "quote_id": "flight-other-city-v1",
+        "version": "v1",
+        "origin": "BJS",
+        "destination": "CAN",
+        "travel_date": "2027-01-12",
+        "cabin": "economy",
+        "price_cents": 80000,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      }
+    ],
+    "hotels": [
+      {
+        "quote_id": "hotel-standard-v1",
+        "version": "v1",
+        "city": "SHA",
+        "check_in": "2027-01-12",
+        "check_out": "2027-01-14",
+        "nightly_price_cents": 40000,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      },
+      {
+        "quote_id": "hotel-expensive-v1",
+        "version": "v1",
+        "city": "SHA",
+        "check_in": "2027-01-12",
+        "check_out": "2027-01-14",
+        "nightly_price_cents": 70000,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      },
+      {
+        "quote_id": "hotel-other-city-v1",
+        "version": "v1",
+        "city": "CAN",
+        "check_in": "2027-01-12",
+        "check_out": "2027-01-14",
+        "nightly_price_cents": 40000,
+        "expires_at": "2027-01-02T00:00:00+08:00"
+      }
+    ]
+  },
+  "demo": {
+    "as_of": "2027-01-01T10:00:00+08:00",
+    "employee": {
+      "employee_id": "demo-employee",
+      "grade": "standard"
+    },
+    "request": {
+      "origin": "BJS",
+      "destination": "SHA",
+      "departure_date": "2027-01-12",
+      "return_date": "2027-01-14",
+      "needs_hotel": true
+    },
+    "selection": {
+      "outbound_quote_id": "flight-out-economy-v1",
+      "return_quote_id": "flight-return-economy-v1",
+      "hotel_quote_id": "hotel-standard-v1",
+      "policy": {
+        "policy_id": "demo-travel-policy",
+        "version": "2027.1"
+      }
+    }
+  }
+}
