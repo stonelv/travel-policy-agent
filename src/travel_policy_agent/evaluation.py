@@ -47,8 +47,19 @@ from .scripted_model import ExtractionStep, ScriptedModel
 from .truesota_model import TrueSotaModel, TrueSotaSettings
 
 FixtureKind = Literal[
-    "normal", "clarification", "no-quotes", "missing-policy", "over-budget", "no-hotel"
+    "normal",
+    "clarification",
+    "hotel-clarification",
+    "no-quotes",
+    "missing-policy",
+    "over-budget",
+    "no-hotel",
 ]
+DatasetName = Literal["travel-v1", "hotel-intent-v1"]
+DATASET_FILES: dict[DatasetName, str] = {
+    "travel-v1": "evaluation-v1.json",
+    "hotel-intent-v1": "hotel-intent-v1.json",
+}
 
 
 class EvaluationCase(Contract):
@@ -59,6 +70,18 @@ class EvaluationCase(Contract):
     messages: Annotated[tuple[str, ...], Field(min_length=1, max_length=8)]
     expected_statuses: Annotated[tuple[RunStatus, ...], Field(min_length=1, max_length=8)]
     expected_hotel: StrictBool = True
+    # Omit the new optional label to preserve the original dataset's normalized hash.
+    expected_hotel_by_turn: (
+        Annotated[tuple[StrictBool | None, ...], Field(min_length=1, max_length=8)] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def hotel_labels_match_turns(self) -> Self:
+        if self.expected_hotel_by_turn is not None and (
+            len(self.expected_hotel_by_turn) != len(self.messages)
+        ):
+            raise ValueError("Hotel intent labels must match the number of messages.")
+        return self
 
 
 class EvaluationDataset(Contract):
@@ -158,9 +181,13 @@ class EvaluationReport(Contract):
     cases: tuple[CaseOutcome, ...]
 
 
-def load_dataset() -> EvaluationDataset:
+def load_dataset(name: DatasetName = "travel-v1") -> EvaluationDataset:
+    try:
+        filename = DATASET_FILES[name]
+    except KeyError:
+        raise ValueError("Unknown evaluation dataset.") from None
     return EvaluationDataset.model_validate_json(
-        files("travel_policy_agent").joinpath("data/evaluation-v1.json").read_text("utf-8")
+        files("travel_policy_agent").joinpath(f"data/{filename}").read_text("utf-8")
     )
 
 
@@ -266,12 +293,15 @@ def _offline_model(
         {**bundle.demo.request.model_dump(), "needs_hotel": case.fixture != "no-hotel"}
     )
     patches: tuple[str, ...]
-    if case.fixture == "clarification":
+    if case.fixture in ("clarification", "hotel-clarification"):
         if len(case.messages) != 2:
             raise ValueError("Clarification fixtures require exactly two messages.")
+        missing = (
+            {"return_date", "needs_hotel"} if case.fixture == "clarification" else {"needs_hotel"}
+        )
         patches = (
-            request.model_dump_json(exclude={"return_date", "needs_hotel"}),
-            request.model_dump_json(include={"return_date", "needs_hotel"}),
+            request.model_dump_json(exclude=missing),
+            request.model_dump_json(include=missing),
         )
     else:
         if len(case.messages) != 1:
@@ -379,6 +409,10 @@ async def evaluate_dataset(
             failures.append("status_mismatch")
         if final.request != expected:
             failures.append("extraction_mismatch")
+        if case.expected_hotel_by_turn is not None and (
+            tuple(turn.draft.needs_hotel for turn in turns) != case.expected_hotel_by_turn
+        ):
+            failures.append("hotel_intent_mismatch")
         if final.error:
             failures.append(final.error.code)
         if final.status == "AWAITING_SELECTION" and (
@@ -482,6 +516,7 @@ def main() -> None:
         default="offline_fixture",
     )
     parser.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
+    parser.add_argument("--dataset", choices=tuple(DATASET_FILES), default="travel-v1")
     parser.add_argument("--limit", type=int)
     parser.add_argument(
         "--case-id", help="Run exactly one case within the selected split; no --limit."
@@ -493,7 +528,7 @@ def main() -> None:
     parser.add_argument("--output-usd-per-million", type=_decimal_argument)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    dataset = load_dataset()
+    dataset = load_dataset(args.dataset)
     try:
         select_cases(dataset, split=args.split, limit=args.limit, case_id=args.case_id)
     except ValueError as error:

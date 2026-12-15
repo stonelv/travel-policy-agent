@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import json
 from datetime import datetime
 from decimal import Decimal
+from importlib.resources import files
 from typing import Literal
 
 import httpx
@@ -27,6 +29,7 @@ from travel_policy_agent.azure_model import (
     prompt_versions,
 )
 from travel_policy_agent.evaluation import (
+    EvaluationCase,
     EvaluationDataset,
     EvaluationReport,
     evaluate_dataset,
@@ -36,7 +39,7 @@ from travel_policy_agent.evaluation import (
 from travel_policy_agent.fixtures import load_demo
 from travel_policy_agent.guidance_demo import POLICY_QUERY
 from travel_policy_agent.knowledge import PolicyKnowledge, document_from_policy
-from travel_policy_agent.model_runtime import CallRecord, schema_diagnostic
+from travel_policy_agent.model_runtime import CallRecord, prompt_text, schema_diagnostic
 from travel_policy_agent.models import PolicyReference, TripRequest
 from travel_policy_agent.tools import ReadOnlyTools, tool_schemas
 
@@ -173,6 +176,7 @@ def test_extraction_patch_payload_and_usage() -> None:
     assert captured[0].headers["api-key"] == KEY
     assert payload["response_format"] == {"type": "json_object"}
     assert payload["messages"][-1]["content"] == context().messages[-1].text
+    assert payload["messages"][0] == {"role": "system", "content": prompt_text("extract")}
     assert payload["max_completion_tokens"] == 1500
     assert "temperature" not in payload
     assert "tools" not in payload
@@ -182,7 +186,8 @@ def test_extraction_patch_payload_and_usage() -> None:
     assert record.input_tokens == 100 and record.output_tokens == 20
     assert record.estimated_cost_usd == Decimal("0.00014")
     assert model.accounted_cost_usd == Decimal("0.00014")
-    assert record.prompt_sha256 == prompt_versions()["extract-v1"]
+    assert record.prompt_version == "extract-v2"
+    assert record.prompt_sha256 == prompt_versions()["extract-v2"]
     assert KEY not in record.model_dump_json() and URL not in record.model_dump_json()
 
 
@@ -537,12 +542,147 @@ def test_dataset_has_thirty_distinct_cases_and_frozen_splits() -> None:
     assert len({case.case_id for case in dataset.cases}) == 30
     assert sum(case.split == "dev" for case in dataset.cases) == 10
     assert sum(case.split == "holdout" for case in dataset.cases) == 20
+    assert hashlib.sha256(dataset.model_dump_json().encode()).hexdigest() == (
+        "3288e7ae14e474243753fb207ca418f6637f3f0011e83febfdec52fecde0665b"
+    )
     with pytest.raises(ValidationError, match="unique"):
         EvaluationDataset(
             version=dataset.version,
             expected_trip=dataset.expected_trip,
             cases=(dataset.cases[0], dataset.cases[0]),
         )
+
+
+def test_prompt_versions_preserve_history_and_use_v2_extraction() -> None:
+    versions = prompt_versions()
+    assert set(versions) == {"extract-v2", "decide-v1"}
+    assert versions["decide-v1"] == (
+        "d46ae4eb765bc76b62fdf737381649a20a1eec00ebeebda89cfbe031bd44b204"
+    )
+    old = files("travel_policy_agent").joinpath("prompts/extract-v1.txt").read_bytes()
+    assert hashlib.sha256(old).hexdigest() == (
+        "dd1a7a54ce2a66398f4aedccd4d184a6110e574099c87dcea56d68af49d7eece"
+    )
+    current = files("travel_policy_agent").joinpath("prompts/extract-v2.txt").read_bytes()
+    assert current.decode() == prompt_text("extract")
+    assert versions["extract-v2"] == hashlib.sha256(current).hexdigest()
+    assert current != old
+
+
+def test_hotel_intent_dataset_replays_all_three_states_without_quality_claims() -> None:
+    dataset = load_dataset("hotel-intent-v1")
+    assert len(dataset.cases) == 10 and all(case.split == "dev" for case in dataset.cases)
+    regression = dataset.cases[0]
+    old_case = next(c for c in load_dataset().cases if c.case_id == "holdout-13")
+    assert regression.messages == old_case.messages
+    assert regression.fixture == old_case.fixture == "over-budget"
+    assert regression.expected_statuses == old_case.expected_statuses
+    report = asyncio.run(evaluate_dataset(dataset))
+    assert report.dataset_version == "synthetic-hotel-intent-dev-v1"
+    assert report.case_count == report.passed == 10
+    assert report.task_success_rate is None and not report.model_quality_evaluated
+    assert report.provider_requests == 0
+    states = set()
+    for spec, outcome in zip(dataset.cases, report.cases, strict=True):
+        assert tuple(t.draft.needs_hotel for t in outcome.turns) == spec.expected_hotel_by_turn
+        for turn in outcome.turns:
+            state = turn.draft.needs_hotel
+            states.add(state)
+            if state is None:
+                assert turn.status == "NEEDS_INPUT"
+                assert turn.draft.return_date == dataset.expected_trip.return_date
+                assert turn.usage.tool_calls == 0 and not turn.tool_executions
+            elif state is False:
+                assert all(tool.name != "search_hotels" for tool in turn.tool_executions)
+                assert all(a.plan.hotel is None for a in turn.assessments)
+            else:
+                assert any(tool.name == "search_hotels" for tool in turn.tool_executions)
+    assert states == {None, False, True}
+
+
+def test_hotel_intent_labels_only_score_and_do_not_drive_replay() -> None:
+    dataset = load_dataset("hotel-intent-v1")
+    case = next(c for c in dataset.cases if c.fixture == "hotel-clarification")
+    changed = dataset.model_dump()
+    changed["cases"] = [{**case.model_dump(), "expected_hotel_by_turn": [False, True]}]
+    report = asyncio.run(evaluate_dataset(EvaluationDataset.model_validate(changed)))
+    assert report.passed == 0
+    assert report.failure_counts == {"hotel_intent_mismatch": 1}
+    assert report.cases[0].turns[0].draft.needs_hotel is None
+    assert report.cases[0].actual_statuses == case.expected_statuses
+    assert report.cases[0].actual_request == dataset.expected_trip
+    assert report.dataset_sha256 != hashlib.sha256(dataset.model_dump_json().encode()).hexdigest()
+
+
+def test_hotel_intent_labels_must_match_message_count() -> None:
+    case = load_dataset("hotel-intent-v1").cases[0]
+    with pytest.raises(ValidationError, match="Hotel intent labels"):
+        EvaluationCase.model_validate({**case.model_dump(), "expected_hotel_by_turn": [None, True]})
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--dataset", "hotel-intent-v1", "--split", "holdout"],
+        ["--dataset", "hotel-intent-v1", "--case-id", "holdout-13"],
+        ["--dataset", "unknown"],
+    ],
+)
+def test_hotel_dataset_cannot_be_mistaken_for_holdout(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str]
+) -> None:
+    monkeypatch.setattr("sys.argv", ["travel-agent-eval", *arguments])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+
+
+def test_cli_selects_hotel_regression_dataset(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        "sys.argv",
+        ["travel-agent-eval", "--dataset", "hotel-intent-v1", "--case-id", "hotel-dev-01"],
+    )
+    main()
+    report = EvaluationReport.model_validate_json(capsys.readouterr().out)
+    assert report.dataset_version == "synthetic-hotel-intent-dev-v1"
+    assert report.case_count == report.passed == 1
+    assert report.cases[0].actual_statuses == ("NO_COMPLIANT_OPTION",)
+    assert report.cases[0].actual_request is not None
+    assert report.cases[0].actual_request.needs_hotel is True
+
+
+def test_hotel_intent_oracle_is_not_sent_to_remote_model() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        content = request.content.decode()
+        for label in ("hotel-dev-", "expected_hotel_by_turn", "expected_statuses", "fixture"):
+            assert label not in content
+        return httpx.Response(401)
+
+    model = AzureChatModel(settings(), limits(), transport=httpx.MockTransport(handle))
+    report = asyncio.run(
+        evaluate_dataset(load_dataset("hotel-intent-v1"), provider=model, case_id="hotel-dev-01")
+    )
+    assert report.provider_requests == 1 and report.passed == 0
+    assert report.cases[0].calls[0].prompt_version == "extract-v2"
+
+
+def test_hotel_quote_regression_detects_original_missing_intent() -> None:
+    patch = load_demo().demo.request.model_dump_json(exclude={"needs_hotel"})
+    model = mocked(response(patch))
+    report = asyncio.run(
+        evaluate_dataset(load_dataset("hotel-intent-v1"), provider=model, case_id="hotel-dev-01")
+    )
+    assert report.passed == 0 and report.provider_requests == 1
+    assert report.failure_counts == {
+        "status_mismatch": 1,
+        "extraction_mismatch": 1,
+        "hotel_intent_mismatch": 1,
+    }
+    turn = report.cases[0].turns[0]
+    assert turn.status == "NEEDS_INPUT" and turn.draft.needs_hotel is None
+    assert turn.usage.tool_calls == 0 and not turn.assessments
 
 
 def test_all_offline_tasks_pass_without_model_quality_claims() -> None:

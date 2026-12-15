@@ -19,7 +19,7 @@ from travel_policy_agent.evaluation import main as evaluation_main
 from travel_policy_agent.fixtures import load_demo
 from travel_policy_agent.guidance_demo import POLICY_QUERY
 from travel_policy_agent.knowledge import document_from_policy
-from travel_policy_agent.model_runtime import CostLimits
+from travel_policy_agent.model_runtime import CostLimits, prompt_text, prompt_versions
 from travel_policy_agent.tools import tool_schemas
 from travel_policy_agent.truesota_model import TrueSotaModel, TrueSotaSettings
 from travel_policy_agent.truesota_probe import main as probe_main
@@ -174,6 +174,9 @@ def test_extract_uses_responses_and_records_real_usage() -> None:
     assert payload["max_output_tokens"] == 1500
     assert "messages" not in payload and "max_completion_tokens" not in payload
     assert payload["input"][-1]["content"] == context().messages[0].text
+    assert payload["input"][0] == {"role": "system", "content": prompt_text("extract")}
+    assert model.records[0].prompt_version == "extract-v2"
+    assert model.records[0].prompt_sha256 == prompt_versions()["extract-v2"]
     assert model.records[0].provider_model == "mock-reported-model"
     assert model.records[0].input_tokens == 100
     assert model.accounted_cost_usd == Decimal("0.00014")

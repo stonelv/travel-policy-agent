@@ -22,4 +22,5 @@ jobs:
       - run: uv run --locked mypy
       - run: uv run --locked pytest -q
       - run: uv run --locked travel-agent-eval --split all --output reports/offline.json
+      - run: uv run --locked travel-agent-eval --dataset hotel-intent-v1 --output reports/hotel-intent-offline.json
       - run: uv build

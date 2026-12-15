@@ -278,14 +278,24 @@ def response_summary(response: CompletionResponse) -> ResponseSummary:
     )
 
 
+PROMPT_NAMES: dict[Literal["extract", "decide"], str] = {
+    "extract": "extract-v2",
+    "decide": "decide-v1",
+}
+
+
 def prompt_text(phase: Literal["extract", "decide"]) -> str:
-    return files("travel_policy_agent").joinpath(f"prompts/{phase}-v1.txt").read_text("utf-8")
+    return (
+        files("travel_policy_agent")
+        .joinpath(f"prompts/{PROMPT_NAMES[phase]}.txt")
+        .read_text("utf-8")
+    )
 
 
 def prompt_versions() -> dict[str, str]:
-    phases: tuple[Literal["extract", "decide"], ...] = ("extract", "decide")
     return {
-        f"{phase}-v1": hashlib.sha256(prompt_text(phase).encode()).hexdigest() for phase in phases
+        name: hashlib.sha256(prompt_text(phase).encode()).hexdigest()
+        for phase, name in PROMPT_NAMES.items()
     }
 
 
@@ -509,7 +519,7 @@ class ChatModel[SettingsT: RequestSettings](ABC):
             self.records.append(
                 CallRecord(
                     phase=phase,
-                    prompt_version=f"{phase}-v1",
+                    prompt_version=PROMPT_NAMES[phase],
                     prompt_sha256=hashlib.sha256(prompt_text(phase).encode()).hexdigest(),
                     outcome=outcome,
                     elapsed_ms=round((perf_counter() - started) * 1000, 3),

@@ -204,6 +204,40 @@ def test_explicit_null_clears_a_previously_extracted_field() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("message", "patch", "expected"),
+    [
+        ("What is the hotel budget?", "{}", True),
+        ("I withdraw my hotel decision; it is undecided.", '{"needs_hotel":null}', None),
+        ("Actually, no hotel is needed.", '{"needs_hotel":false}', False),
+    ],
+)
+def test_hotel_patch_preserves_withdraws_or_replaces_prior_confirmation(
+    message: str, patch: str, expected: bool | None
+) -> None:
+    request = load_demo().demo.request
+    model = ScriptedModel(
+        (
+            ExtractionStep("first", request.model_dump_json(exclude={"return_date"})),
+            ExtractionStep(message, patch),
+        ),
+        (),
+    )
+
+    async def scenario() -> None:
+        agent = session(model)
+        first = await agent.advance("first")
+        assert first.draft.needs_hotel is True
+        result = await agent.advance(message)
+        assert result.draft.needs_hotel is expected
+        assert result.draft.origin == request.origin
+        assert result.draft.departure_date == request.departure_date
+        assert result.status == "NEEDS_INPUT"
+        assert result.usage.tool_calls == 0
+
+    asyncio.run(scenario())
+
+
 def test_past_dates_request_correction() -> None:
     payload = {
         **load_demo().demo.request.model_dump(mode="json"),

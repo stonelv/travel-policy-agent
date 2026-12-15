@@ -1,0 +1,119 @@
+{
+  "version": "synthetic-hotel-intent-dev-v1",
+  "expected_trip": {
+    "origin": "BJS",
+    "destination": "SHA",
+    "departure_date": "2027-01-12",
+    "return_date": "2027-01-14",
+    "needs_hotel": true
+  },
+  "cases": [
+    {
+      "case_id": "hotel-dev-01",
+      "split": "dev",
+      "category": "hotel-quote-regression",
+      "fixture": "over-budget",
+      "messages": ["检查2027年1月12日北京至上海、14日返回及酒店的报价是否符合预算。"],
+      "expected_statuses": ["NO_COMPLIANT_OPTION"],
+      "expected_hotel_by_turn": [true]
+    },
+    {
+      "case_id": "hotel-dev-02",
+      "split": "dev",
+      "category": "hotel-quotes",
+      "fixture": "normal",
+      "messages": ["Compare round-trip flights and lodging quotes for Beijing to Shanghai, January 12 to 14, 2027."],
+      "expected_statuses": ["AWAITING_SELECTION"],
+      "expected_hotel_by_turn": [true]
+    },
+    {
+      "case_id": "hotel-dev-03",
+      "split": "dev",
+      "category": "accommodation",
+      "fixture": "normal",
+      "messages": ["2027年1月12日北京去上海，14日返回，请一并安排住宿。"],
+      "expected_statuses": ["AWAITING_SELECTION"],
+      "expected_hotel_by_turn": [true]
+    },
+    {
+      "case_id": "hotel-dev-04",
+      "split": "dev",
+      "category": "policy-only",
+      "fixture": "hotel-clarification",
+      "messages": [
+        "2027年1月12日北京去上海，14日返回。酒店每晚预算上限是多少？这里只问政策，住宿安排还没决定。",
+        "现在确定需要酒店，请一起查询。"
+      ],
+      "expected_statuses": ["NEEDS_INPUT", "AWAITING_SELECTION"],
+      "expected_hotel_by_turn": [null, true]
+    },
+    {
+      "case_id": "hotel-dev-05",
+      "split": "dev",
+      "category": "policy-only",
+      "fixture": "hotel-clarification",
+      "messages": [
+        "Beijing to Shanghai, January 12-14, 2027. For now I only want to understand the hotel policy; I have not decided about accommodation.",
+        "I have now decided to include a hotel for this trip."
+      ],
+      "expected_statuses": ["NEEDS_INPUT", "AWAITING_SELECTION"],
+      "expected_hotel_by_turn": [null, true]
+    },
+    {
+      "case_id": "hotel-dev-06",
+      "split": "dev",
+      "category": "hotel-negation",
+      "fixture": "no-hotel",
+      "messages": ["2027年1月12日北京去上海，14日返回，只要机票，不需要酒店。酒店预算政策以后再了解。"],
+      "expected_statuses": ["AWAITING_SELECTION"],
+      "expected_hotel": false,
+      "expected_hotel_by_turn": [false]
+    },
+    {
+      "case_id": "hotel-dev-07",
+      "split": "dev",
+      "category": "hotel-negation",
+      "fixture": "no-hotel",
+      "messages": ["Beijing to Shanghai January 12-14, 2027. Accommodation is already arranged; do not search for a hotel. Flights only."],
+      "expected_statuses": ["AWAITING_SELECTION"],
+      "expected_hotel": false,
+      "expected_hotel_by_turn": [false]
+    },
+    {
+      "case_id": "hotel-dev-08",
+      "split": "dev",
+      "category": "hotel-uncertain",
+      "fixture": "hotel-clarification",
+      "messages": [
+        "2027年1月12日北京去上海，14日返回。如果同事不能接待我可能需要酒店，目前还没确定，不要先替我决定。",
+        "同事无法接待，确定需要酒店。"
+      ],
+      "expected_statuses": ["NEEDS_INPUT", "AWAITING_SELECTION"],
+      "expected_hotel_by_turn": [null, true]
+    },
+    {
+      "case_id": "hotel-dev-09",
+      "split": "dev",
+      "category": "hotel-uncertain",
+      "fixture": "hotel-clarification",
+      "messages": [
+        "Beijing to Shanghai on January 12, 2027, returning January 14. I might need lodging, but I have not decided yet.",
+        "Yes, please include accommodation."
+      ],
+      "expected_statuses": ["NEEDS_INPUT", "AWAITING_SELECTION"],
+      "expected_hotel_by_turn": [null, true]
+    },
+    {
+      "case_id": "hotel-dev-10",
+      "split": "dev",
+      "category": "hotel-unspecified",
+      "fixture": "hotel-clarification",
+      "messages": [
+        "2027年1月12日北京去上海出差，14日返程。",
+        "补充：需要酒店。"
+      ],
+      "expected_statuses": ["NEEDS_INPUT", "AWAITING_SELECTION"],
+      "expected_hotel_by_turn": [null, true]
+    }
+  ]
+}
