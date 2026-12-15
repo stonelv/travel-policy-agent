@@ -72,6 +72,20 @@ class ToolObservation(Contract):
     arguments: dict[str, JsonValue] = {}
 
 
+class ToolExecutionRecord(Contract):
+    turn: Annotated[int, Field(strict=True, ge=1)]
+    call_id: Identifier
+    name: Literal["search_flights", "search_hotels", "retrieve_policy", "unknown"]
+    arguments: dict[str, JsonValue] = {}
+    outcome: Literal["running", "ok", "rejected", "failed", "cancelled"]
+    elapsed_ms: Annotated[float, Field(ge=0)] = 0
+    error_code: str | None = None
+    scope: Literal["outbound", "return", "hotel", "policy"] | None = None
+    quote_ids: tuple[Identifier, ...] = ()
+    citations: tuple[CitationReference, ...] = ()
+    retrieval_status: Literal["found", "no_match", "unavailable"] | None = None
+
+
 class ModelContext(Contract):
     run_id: Identifier | None = None
     messages: tuple[UserMessage, ...]
@@ -162,6 +176,7 @@ class RunResult(Contract):
     recommended_candidate_id: Identifier | None = None
     selected: SelectedCandidate | None = None
     usage: Usage = Usage()
+    tool_executions: tuple[ToolExecutionRecord, ...] = ()
     events: tuple[RunEvent, ...] = ()
     error: AgentFailure | None = None
 

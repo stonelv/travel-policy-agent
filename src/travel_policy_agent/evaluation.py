@@ -16,13 +16,33 @@ from pydantic import Field, StrictBool, ValidationError, model_validator
 
 from .agent import AgentSession
 from .agent_demo import search_action
-from .agent_models import CandidateIds, FinishAction, RunResult, RunStatus, ToolAction, ToolCall
+from .agent_models import (
+    CandidateIds,
+    FinishAction,
+    RunResult,
+    RunStatus,
+    ToolAction,
+    ToolCall,
+    ToolExecutionRecord,
+    TripDraft,
+    Usage,
+)
 from .azure_model import AzureChatModel, AzureSettings
 from .fixtures import load_demo
 from .guidance_demo import POLICY_QUERY
 from .knowledge import CitationReference, PolicyKnowledge, document_from_policy
 from .model_runtime import CallRecord, CostLimits, prompt_versions
-from .models import Contract, FixtureBundle, Identifier, PolicyReference, TripRequest
+from .models import (
+    CandidateSelection,
+    ComplianceStatus,
+    Contract,
+    FixtureBundle,
+    Identifier,
+    PolicyReference,
+    PricedPlan,
+    RuleStatus,
+    TripRequest,
+)
 from .scripted_model import ExtractionStep, ScriptedModel
 from .truesota_model import TrueSotaModel, TrueSotaSettings
 
@@ -54,6 +74,37 @@ class EvaluationDataset(Contract):
         return self
 
 
+class CheckSnapshot(Contract):
+    rule_id: str
+    status: RuleStatus
+    actual: str
+    expected: str
+    evidence: CitationReference | None
+
+
+class CandidateSnapshot(Contract):
+    candidate_id: Identifier
+    selection: CandidateSelection
+    plan: PricedPlan
+    status: ComplianceStatus
+    checks: tuple[CheckSnapshot, ...]
+    citations: tuple[CitationReference, ...]
+    missing_clauses: tuple[str, ...]
+
+
+class TurnSnapshot(Contract):
+    turn: int
+    status: RunStatus
+    draft: TripDraft
+    request: TripRequest | None
+    error_code: str | None
+    usage: Usage
+    tool_executions: tuple[ToolExecutionRecord, ...]
+    assessments: tuple[CandidateSnapshot, ...]
+    eligible_candidate_ids: tuple[Identifier, ...]
+    recommended_candidate_id: Identifier | None
+
+
 class CaseOutcome(Contract):
     case_id: str
     split: str
@@ -67,6 +118,7 @@ class CaseOutcome(Contract):
     model_requests: int
     tool_calls: int
     calls: tuple[CallRecord, ...]
+    turns: tuple[TurnSnapshot, ...]
 
 
 EvaluationMode = Literal[
@@ -75,6 +127,7 @@ EvaluationMode = Literal[
 
 
 class EvaluationReport(Contract):
+    schema_version: Literal["2"]
     dataset_version: str
     dataset_sha256: str
     mode: EvaluationMode
@@ -108,6 +161,79 @@ class EvaluationReport(Contract):
 def load_dataset() -> EvaluationDataset:
     return EvaluationDataset.model_validate_json(
         files("travel_policy_agent").joinpath("data/evaluation-v1.json").read_text("utf-8")
+    )
+
+
+def select_cases(
+    dataset: EvaluationDataset,
+    *,
+    split: Literal["dev", "holdout", "all"] = "dev",
+    limit: int | None = None,
+    case_id: str | None = None,
+) -> tuple[EvaluationCase, ...]:
+    if limit is not None and limit < 1:
+        raise ValueError("Evaluation limit must be positive.")
+    if case_id is not None and limit is not None:
+        raise ValueError("--case-id cannot be combined with --limit.")
+    cases = tuple(case for case in dataset.cases if split == "all" or case.split == split)
+    if case_id is not None:
+        cases = tuple(case for case in cases if case.case_id == case_id)
+    if limit is not None:
+        cases = cases[:limit]
+    if not cases:
+        raise ValueError("No evaluation cases match the selected split and case ID.")
+    return cases
+
+
+def _turn_snapshot(turn: RunResult) -> TurnSnapshot:
+    return TurnSnapshot(
+        turn=turn.revision,
+        status=turn.status,
+        draft=turn.draft,
+        request=turn.request,
+        error_code=turn.error.code if turn.error else None,
+        usage=turn.usage,
+        tool_executions=turn.tool_executions,
+        assessments=tuple(
+            CandidateSnapshot(
+                candidate_id=item.candidate_id,
+                selection=item.selection,
+                plan=item.evaluation.plan,
+                status=item.evaluation.status,
+                checks=tuple(
+                    CheckSnapshot(
+                        rule_id=check.rule_id,
+                        status=check.status,
+                        actual=check.actual,
+                        expected=check.expected,
+                        evidence=CitationReference(
+                            policy_id=check.evidence.policy_id,
+                            version=check.evidence.version,
+                            clause_id=check.evidence.clause_id,
+                        )
+                        if check.evidence
+                        else None,
+                    )
+                    for check in item.evaluation.checks
+                ),
+                citations=tuple(
+                    CitationReference(
+                        policy_id=citation.policy_id,
+                        version=citation.version,
+                        clause_id=citation.clause_id,
+                    )
+                    for citation in item.citations
+                ),
+                missing_clauses=item.missing_clauses,
+            )
+            for item in turn.assessments
+        ),
+        eligible_candidate_ids=tuple(
+            item.candidate_id
+            for item in turn.assessments
+            if item.evaluation.status == ComplianceStatus.COMPLIANT
+        ),
+        recommended_candidate_id=turn.recommended_candidate_id,
     )
 
 
@@ -217,17 +343,12 @@ async def evaluate_dataset(
     azure: AzureChatModel | None = None,
     provider: AzureChatModel | TrueSotaModel | None = None,
     limit: int | None = None,
+    case_id: str | None = None,
 ) -> EvaluationReport:
     if azure is not None and provider is not None:
         raise ValueError("Pass only one provider; azure is a compatibility alias.")
     remote = provider if provider is not None else azure
-    if limit is not None and limit < 1:
-        raise ValueError("Evaluation limit must be positive.")
-    cases = tuple(case for case in dataset.cases if split == "all" or case.split == split)
-    if limit is not None:
-        cases = cases[:limit]
-    if not cases:
-        raise ValueError("No evaluation cases match the selected split.")
+    cases = select_cases(dataset, split=split, limit=limit, case_id=case_id)
     outcomes: list[CaseOutcome] = []
     initial_cost = remote.accounted_cost_usd if remote else Decimal(0)
     for case in cases:
@@ -283,6 +404,7 @@ async def evaluate_dataset(
                 model_requests=sum(turn.usage.model_calls for turn in turns),
                 tool_calls=sum(turn.usage.tool_calls for turn in turns),
                 calls=tuple(remote.records[start_record:]) if remote else (),
+                turns=tuple(_turn_snapshot(turn) for turn in turns),
             )
         )
     records = tuple(record for outcome in outcomes for record in outcome.calls)
@@ -300,6 +422,7 @@ async def evaluate_dataset(
     latencies = sorted(outcome.elapsed_ms for outcome in outcomes)
     passed = sum(outcome.passed for outcome in outcomes)
     return EvaluationReport(
+        schema_version="2",
         dataset_version=dataset.version,
         dataset_sha256=hashlib.sha256(dataset.model_dump_json().encode()).hexdigest(),
         mode=report_mode,
@@ -360,6 +483,9 @@ def main() -> None:
     )
     parser.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
     parser.add_argument("--limit", type=int)
+    parser.add_argument(
+        "--case-id", help="Run exactly one case within the selected split; no --limit."
+    )
     parser.add_argument("--allow-live", action="store_true")
     parser.add_argument("--max-requests", type=int)
     parser.add_argument("--max-cost-usd", type=_decimal_argument)
@@ -367,6 +493,15 @@ def main() -> None:
     parser.add_argument("--output-usd-per-million", type=_decimal_argument)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    dataset = load_dataset()
+    try:
+        select_cases(dataset, split=args.split, limit=args.limit, case_id=args.case_id)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.output and (args.output.suffix != ".json" or args.output.exists()):
+        parser.error(
+            "Report path must be a new .json file; existing files will not be overwritten."
+        )
     model: AzureChatModel | TrueSotaModel | None = None
     if args.mode != "offline_fixture":
         if not args.allow_live or any(
@@ -397,14 +532,10 @@ def main() -> None:
             parser.error(str(error))
     elif args.allow_live:
         parser.error("--allow-live is incompatible with offline mode.")
-    if args.output and (args.output.suffix != ".json" or args.output.exists()):
-        parser.error(
-            "Report path must be a new .json file; existing files will not be overwritten."
-        )
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit must be positive.")
     report = asyncio.run(
-        evaluate_dataset(load_dataset(), split=args.split, provider=model, limit=args.limit)
+        evaluate_dataset(
+            dataset, split=args.split, provider=model, limit=args.limit, case_id=args.case_id
+        )
     )
     rendered = report.model_dump_json(indent=2)
     if args.output:

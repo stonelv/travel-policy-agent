@@ -5,7 +5,7 @@ from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, Field, JsonValue, SecretStr, model_validator
+from pydantic import BaseModel, Field, JsonValue, SecretStr, ValidationError, model_validator
 
 from .agent_models import ActionResponse, AgentError, FinishAction, ModelContext, ToolCall
 from .model_runtime import (
@@ -16,6 +16,7 @@ from .model_runtime import (
     ModelMessage,
     NativeCall,
     NativeFunction,
+    ProviderSchemaError,
     RequestSettings,
     TokenUsage,
 )
@@ -102,7 +103,10 @@ def parse_response(content: bytes) -> CompletionResponse:
     for item in response.output:
         kind = item.get("type")
         if kind == "function_call":
-            call = ResponseFunction.model_validate(item)
+            try:
+                call = ResponseFunction.model_validate(item)
+            except ValidationError as error:
+                raise ProviderSchemaError("response_item_schema", error) from None
             calls.append(
                 NativeCall(
                     id=call.call_id,
@@ -111,18 +115,19 @@ def parse_response(content: bytes) -> CompletionResponse:
                 )
             )
         elif kind == "message":
-            message = ResponseMessage.model_validate(item)
+            try:
+                message = ResponseMessage.model_validate(item)
+            except ValidationError as error:
+                raise ProviderSchemaError("response_item_schema", error) from None
             for part in message.content:
                 if part.type == "output_text" and part.text is not None:
                     texts.append(part.text)
                 elif part.type == "refusal" and part.refusal:
                     refusal = part.refusal
                 else:
-                    raise AgentError("PROVIDER_SCHEMA", "Responses content is missing its text.")
+                    raise ProviderSchemaError("missing_output_text")
         elif kind != "reasoning":
-            raise AgentError(
-                "PROVIDER_SCHEMA", "An unsupported Responses output item was returned."
-            )
+            raise ProviderSchemaError("unsupported_output_item")
     reason = (
         ("tool_calls" if calls else "stop")
         if response.status == "completed"

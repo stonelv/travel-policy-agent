@@ -425,7 +425,13 @@ class SlowTools(ReadOnlyTools):
 def test_tool_deadline_is_enforced() -> None:
     agent = session(limits=Limits(timeout_seconds=0.03))
     agent.tools = SlowTools(load_demo().catalog)
-    assert_failure(asyncio.run(agent.advance("complete")), "DEADLINE_EXCEEDED")
+    result = asyncio.run(agent.advance("complete"))
+    assert_failure(result, "DEADLINE_EXCEEDED")
+    record = result.tool_executions[0]
+    assert record.outcome == "failed"
+    assert record.error_code == "DEADLINE_EXCEEDED"
+    assert record.elapsed_ms > 0
+    assert record.quote_ids == ()
 
 
 class FailingTools(ReadOnlyTools):
@@ -441,6 +447,12 @@ def test_tool_failure_is_not_empty_search_success() -> None:
     result = asyncio.run(agent.advance("complete"))
     assert_failure(result, "TOOL_UNAVAILABLE")
     assert result.usage.tool_calls == 1
+    assert len(result.tool_executions) == 1
+    record = result.tool_executions[0]
+    assert record.outcome == "failed"
+    assert record.error_code == "TOOL_UNAVAILABLE"
+    assert "Synthetic tool failure." not in record.model_dump_json()
+    assert record.arguments == {"origin": "BJS", "destination": "SHA", "travel_date": "2027-01-12"}
 
 
 class ObservingModel(ScriptedModel):
@@ -652,4 +664,81 @@ def test_large_tool_output_fails_explicitly() -> None:
     payload["flights"] = [{**base, "quote_id": f"quote-{index}"} for index in range(51)]
     agent = session()
     agent.tools = ReadOnlyTools(Catalog.model_validate(payload))
-    assert_failure(asyncio.run(agent.advance("complete")), "TOOL_OUTPUT_LIMIT")
+    result = asyncio.run(agent.advance("complete"))
+    assert_failure(result, "TOOL_OUTPUT_LIMIT")
+    record = result.tool_executions[0]
+    assert record.outcome == "failed"
+    assert record.error_code == "TOOL_OUTPUT_LIMIT"
+    assert record.quote_ids == ()
+
+
+def test_rejected_tool_arguments_are_not_recorded_or_executed() -> None:
+    secret = "private-query-value"
+    action = one_call(arguments={"origin": secret, "extra": secret})
+    result = run(script(actions=(action,)))
+    assert_failure(result, "INVALID_TOOL_ARGUMENTS")
+    assert result.usage.tool_calls == 0
+    assert len(result.tool_executions) == 1
+    record = result.tool_executions[0]
+    assert record.outcome == "rejected"
+    assert record.arguments == {}
+    assert record.error_code == "INVALID_TOOL_ARGUMENTS"
+    assert secret not in record.model_dump_json()
+
+
+def test_unknown_tool_name_is_redacted_in_diagnostics() -> None:
+    result = run(script(actions=(one_call(name="private-tool-name"),)))
+    assert_failure(result, "UNKNOWN_TOOL")
+    record = result.tool_executions[0]
+    assert record.name == "unknown"
+    assert record.outcome == "rejected"
+    assert "private-tool-name" not in record.model_dump_json()
+
+
+def test_partial_tool_failure_retains_previous_success() -> None:
+    class FailSecondTool(ReadOnlyTools):
+        async def execute(
+            self, call: ToolCall, request: TripRequest, *, as_of: datetime
+        ) -> ToolObservation:
+            if call.arguments.get("origin") == request.destination:
+                raise AgentError("TOOL_UNAVAILABLE", "private failure detail")
+            return await super().execute(call, request, as_of=as_of)
+
+    agent = session()
+    agent.tools = FailSecondTool(load_demo().catalog)
+    result = asyncio.run(agent.advance("complete"))
+    assert_failure(result, "TOOL_UNAVAILABLE")
+    assert result.usage.tool_calls == 2
+    assert [record.outcome for record in result.tool_executions] == ["ok", "failed"]
+    assert result.tool_executions[0].quote_ids
+    assert result.tool_executions[1].error_code == "TOOL_UNAVAILABLE"
+    assert all("private failure detail" not in r.model_dump_json() for r in result.tool_executions)
+
+
+def test_tool_cancellation_is_recorded_and_propagated() -> None:
+    started = asyncio.Event()
+
+    class BlockingTools(ReadOnlyTools):
+        async def execute(
+            self, call: ToolCall, request: TripRequest, *, as_of: datetime
+        ) -> ToolObservation:
+            started.set()
+            await asyncio.sleep(10)
+            return await super().execute(call, request, as_of=as_of)
+
+    async def scenario() -> None:
+        agent = session()
+        agent.tools = BlockingTools(load_demo().catalog)
+        task = asyncio.create_task(agent.advance("complete"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        result = agent.result()
+        assert_failure(result, "CANCELLED")
+        assert len(result.tool_executions) == result.usage.tool_calls == 1
+        assert result.tool_executions[0].outcome == "cancelled"
+        assert result.tool_executions[0].error_code == "CANCELLED"
+        assert result.tool_executions[0].elapsed_ms >= 0
+
+    asyncio.run(scenario())

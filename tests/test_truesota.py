@@ -14,7 +14,7 @@ from travel_policy_agent.agent_models import (
     TripDraft,
     UserMessage,
 )
-from travel_policy_agent.evaluation import evaluate_dataset, load_dataset
+from travel_policy_agent.evaluation import EvaluationReport, evaluate_dataset, load_dataset
 from travel_policy_agent.evaluation import main as evaluation_main
 from travel_policy_agent.fixtures import load_demo
 from travel_policy_agent.guidance_demo import POLICY_QUERY
@@ -285,6 +285,106 @@ def test_invalid_responses_are_not_silent_success(
     assert error.value.code == code
     assert len(requests) == 1
     assert model.records[0].outcome == code
+    assert (model.records[0].schema_diagnostic is not None) == (code == "PROVIDER_SCHEMA")
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        (response({"type": KEY, "text": KEY}), "unsupported_output_item"),
+        (
+            response(
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text"}]}
+            ),
+            "missing_output_text",
+        ),
+        (
+            response(
+                {
+                    "type": "function_call",
+                    "call_id": "call-1",
+                    "name": "finish",
+                    "arguments": {"secret": KEY},
+                }
+            ),
+            "response_item_schema",
+        ),
+        (
+            response({"type": "message", "role": KEY, "content": []}),
+            "response_item_schema",
+        ),
+        (httpx.Response(200, json={"status": KEY}), "response_schema"),
+    ],
+)
+def test_responses_parser_diagnostics_are_redacted(reply: httpx.Response, reason: str) -> None:
+    model, requests = model_with(reply)
+    with pytest.raises(AgentError) as error:
+        asyncio.run(model.decide(context()))
+    assert error.value.code == "PROVIDER_SCHEMA"
+    record = model.records[0]
+    assert record.schema_diagnostic is not None
+    assert record.schema_diagnostic.reason == reason
+    assert record.schema_diagnostic.response is None
+    assert record.input_tokens is None and record.estimated_cost_usd is None
+    assert model.accounted_cost_usd > 0
+    assert len(requests) == 1
+    assert KEY not in record.model_dump_json()
+
+
+@pytest.mark.parametrize("failure", ["mixed-text", "plain-text", "missing-field", "invalid-json"])
+def test_final_decision_failure_has_diagnostics_in_evaluation_report(failure: str) -> None:
+    bundle = load_demo()
+    calls = json.loads(search_action(bundle.demo.request))["calls"]
+    queries = [function(call["name"], call["arguments"], call["call_id"]) for call in calls]
+    queries.append(function("retrieve_policy", {"query": POLICY_QUERY}, "policy"))
+    valid_finish = function("finish", {"kind": "finish", "candidates": []})
+    if failure == "mixed-text":
+        final = response(REASONING, text_item(KEY), valid_finish)
+    elif failure == "plain-text":
+        final = response(REASONING, text_item(KEY))
+    elif failure == "missing-field":
+        final = response(REASONING, function("finish", {"kind": "finish"}))
+    else:
+        final = response(REASONING, {**valid_finish, "arguments": KEY})
+    model, requests = model_with(
+        response(text_item(bundle.demo.request.model_dump_json())),
+        response(REASONING, *queries),
+        final,
+    )
+    report = asyncio.run(evaluate_dataset(load_dataset(), provider=model, case_id="dev-02"))
+    assert report.case_count == 1 and report.passed == 0
+    assert report.failure_counts == {"status_mismatch": 1, "PROVIDER_SCHEMA": 1}
+    assert report.provider_requests == len(requests) == 3
+    case = report.cases[0]
+    assert case.actual_statuses == ("FAILED",)
+    assert case.actual_request == bundle.demo.request
+    turn = case.turns[0]
+    assert len(turn.tool_executions) == 4
+    assert all(tool.outcome == "ok" for tool in turn.tool_executions)
+    assert not turn.assessments and not turn.eligible_candidate_ids
+    assert turn.recommended_candidate_id is None
+    assert case.calls[0].schema_diagnostic is None
+    assert case.calls[1].schema_diagnostic is None
+    diagnostic = case.calls[-1].schema_diagnostic
+    assert diagnostic is not None and diagnostic.response is not None
+    if failure in ("mixed-text", "plain-text"):
+        assert diagnostic.reason == "decision_shape"
+        assert diagnostic.response.has_text
+        assert diagnostic.response.tool_call_count == (1 if failure == "mixed-text" else 0)
+        assert diagnostic.validation_errors == ()
+    else:
+        assert diagnostic.reason == "finish_arguments"
+        assert diagnostic.response.function_names == ("finish",)
+        assert not diagnostic.response.has_text
+        issue = diagnostic.validation_errors[0]
+        assert issue.path == (("candidates",) if failure == "missing-field" else ())
+        assert issue.error_type == ("missing" if failure == "missing-field" else "json_invalid")
+    assert report.observed_input_tokens == 300 and report.observed_output_tokens == 60
+    assert report.unknown_usage_requests == 0
+    assert report.estimated_known_cost_usd == report.accounted_cost_usd == Decimal("0.00042")
+    rendered = report.model_dump_json()
+    assert KEY not in rendered and "opaque-test-reasoning" not in rendered
+    assert EvaluationReport.model_validate_json(rendered) == report
 
 
 def test_budget_and_missing_run_id_stop_before_transport() -> None:
@@ -334,6 +434,16 @@ def test_agent_evaluation_end_to_end_does_not_claim_real_model_quality() -> None
     assert report.provider_requests == len(requests) == 3
     assert "opaque-test-reasoning" not in report.model_dump_json()
     assert KEY not in report.model_dump_json()
+    turn = report.cases[0].turns[0]
+    assert report.schema_version == "2"
+    assert len(turn.tool_executions) == 4
+    assert [record.call_id for record in turn.tool_executions] == [
+        *(call["call_id"] for call in search),
+        "policy",
+    ]
+    assert all(record.outcome == "ok" for record in turn.tool_executions)
+    assert turn.assessments[0].plan.total_cents == 250000
+    assert turn.tool_executions[-1].arguments == {"query_redacted": True, "top_k": 6}
     inputs = json.loads(requests[-1].content)["input"]
     assert sum(item.get("type") == "function_call_output" for item in inputs) == 4
 

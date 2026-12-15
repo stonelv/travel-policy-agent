@@ -123,6 +123,22 @@ def assert_failure(result: RunResult, code: str) -> None:
     assert result.selected is None
 
 
+def test_policy_tool_trace_redacts_free_text_and_preserves_references() -> None:
+    private_query = f"{POLICY_QUERY} private-query-value"
+    result = asyncio.run(agent(query=private_query).advance("complete"))
+    assert result.status == "AWAITING_SELECTION"
+    record = result.tool_executions[-1]
+    assert record.name == "retrieve_policy"
+    assert record.arguments == {"query_redacted": True, "top_k": 6}
+    assert record.outcome == "ok"
+    assert record.scope == "policy"
+    assert record.retrieval_status == "found"
+    assert set(record.citations) == set(citations())
+    rendered = record.model_dump_json()
+    assert "private-query-value" not in rendered
+    assert all(clause.text not in rendered for clause in knowledge().documents[0].clauses)
+
+
 @pytest.mark.parametrize(
     ("query", "clause"),
     [

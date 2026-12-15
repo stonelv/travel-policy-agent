@@ -51,6 +51,159 @@ class CostLimits(Contract):
         ) / Decimal(1_000_000)
 
 
+SchemaReason = Literal[
+    "response_schema",
+    "response_item_schema",
+    "unsupported_output_item",
+    "missing_output_text",
+    "extraction_shape",
+    "extraction_fields",
+    "decision_shape",
+    "finish_arguments",
+    "tool_arguments",
+    "action_schema",
+]
+
+SAFE_SCHEMA_FIELDS = frozenset(
+    {
+        "model",
+        "choices",
+        "finish_reason",
+        "message",
+        "content",
+        "refusal",
+        "tool_calls",
+        "id",
+        "type",
+        "function",
+        "name",
+        "arguments",
+        "usage",
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "status",
+        "output",
+        "call_id",
+        "role",
+        "text",
+        "origin",
+        "destination",
+        "departure_date",
+        "return_date",
+        "needs_hotel",
+        "kind",
+        "candidates",
+        "citations",
+        "outbound_quote_id",
+        "return_quote_id",
+        "hotel_quote_id",
+        "policy_id",
+        "version",
+        "clause_id",
+        "calls",
+    }
+)
+SAFE_SCHEMA_ERROR_TYPES = frozenset(
+    {
+        "missing",
+        "extra_forbidden",
+        "json_invalid",
+        "json_type",
+        "model_type",
+        "model_attributes_type",
+        "dict_type",
+        "list_type",
+        "tuple_type",
+        "string_type",
+        "string_too_short",
+        "string_too_long",
+        "string_pattern_mismatch",
+        "bool_type",
+        "int_type",
+        "int_parsing",
+        "int_from_float",
+        "float_type",
+        "float_parsing",
+        "literal_error",
+        "too_long",
+        "too_short",
+        "greater_than_equal",
+        "less_than_equal",
+        "date_type",
+        "date_parsing",
+        "date_from_datetime_parsing",
+        "value_error",
+        "union_tag_invalid",
+        "union_tag_not_found",
+        "invalid-json-value",
+    }
+)
+SAFE_FUNCTION_NAMES = frozenset({"search_flights", "search_hotels", "retrieve_policy", "finish"})
+
+
+class SchemaIssue(Contract):
+    path: Annotated[tuple[str | int, ...], Field(max_length=12)]
+    error_type: str
+
+
+class ResponseSummary(Contract):
+    finish_reason: str
+    has_text: bool
+    has_refusal: bool
+    tool_call_count: int
+    function_names: Annotated[tuple[str, ...], Field(max_length=8)]
+    function_names_truncated: bool
+
+
+class SchemaDiagnostic(Contract):
+    reason: SchemaReason
+    response: ResponseSummary | None = None
+    validation_error_count: int = 0
+    validation_errors: Annotated[tuple[SchemaIssue, ...], Field(max_length=8)] = ()
+    validation_errors_truncated: bool = False
+
+
+def schema_diagnostic(
+    reason: SchemaReason,
+    error: ValidationError | None = None,
+    response: ResponseSummary | None = None,
+) -> SchemaDiagnostic:
+    errors = (
+        error.errors(include_input=False, include_context=False, include_url=False) if error else []
+    )
+    return SchemaDiagnostic(
+        reason=reason,
+        response=response,
+        validation_error_count=len(errors),
+        validation_errors=tuple(
+            SchemaIssue(
+                path=tuple(
+                    part
+                    if (
+                        isinstance(part, int)
+                        and 0 <= part < 1000
+                        or isinstance(part, str)
+                        and part in SAFE_SCHEMA_FIELDS
+                    )
+                    else "redacted"
+                    for part in item["loc"][:12]
+                ),
+                error_type=item["type"] if item["type"] in SAFE_SCHEMA_ERROR_TYPES else "other",
+            )
+            for item in errors[:8]
+        ),
+        validation_errors_truncated=len(errors) > 8 or any(len(e["loc"]) > 12 for e in errors[:8]),
+    )
+
+
+class ProviderSchemaError(AgentError):
+    def __init__(self, reason: SchemaReason, error: ValidationError | None = None) -> None:
+        super().__init__("PROVIDER_SCHEMA", "Provider response violates the expected schema.")
+        self.diagnostic = schema_diagnostic(reason, error)
+
+
 class CallRecord(Contract):
     phase: Literal["extract", "decide"]
     prompt_version: str
@@ -62,6 +215,7 @@ class CallRecord(Contract):
     input_tokens: int | None = None
     output_tokens: int | None = None
     estimated_cost_usd: Decimal | None = None
+    schema_diagnostic: SchemaDiagnostic | None = None
 
 
 class JsonObject(RootModel[dict[str, JsonValue]]):
@@ -104,6 +258,24 @@ class CompletionResponse(BaseModel):
     choices: Annotated[list[ModelChoice], Field(min_length=1, max_length=1)]
     usage: TokenUsage
     output_items: tuple[dict[str, JsonValue], ...] = ()
+
+
+def response_summary(response: CompletionResponse) -> ResponseSummary:
+    choice = response.choices[0]
+    message = choice.message
+    return ResponseSummary(
+        finish_reason=choice.finish_reason
+        if choice.finish_reason in ("stop", "tool_calls", "length", "content_filter", "failed")
+        else "other",
+        has_text=bool(message.content),
+        has_refusal=bool(message.refusal),
+        tool_call_count=len(message.tool_calls),
+        function_names=tuple(
+            call.function.name if call.function.name in SAFE_FUNCTION_NAMES else "unknown"
+            for call in message.tool_calls[:8]
+        ),
+        function_names_truncated=len(message.tool_calls) > 8,
+    )
 
 
 def prompt_text(phase: Literal["extract", "decide"]) -> str:
@@ -263,6 +435,7 @@ class ChatModel[SettingsT: RequestSettings](ABC):
         outcome = "PROVIDER_ERROR"
         parsed: CompletionResponse | None = None
         cost: Decimal | None = None
+        diagnostic: SchemaDiagnostic | None = None
         try:
             async with httpx.AsyncClient(
                 transport=self.transport,
@@ -299,8 +472,22 @@ class ChatModel[SettingsT: RequestSettings](ABC):
             normalized = self._result(phase, parsed, context)
             outcome = "ok"
             return normalized
-        except ValidationError:
+        except ProviderSchemaError as error:
+            outcome = error.code
+            diagnostic = SchemaDiagnostic.model_validate(
+                {
+                    **error.diagnostic.model_dump(),
+                    "response": response_summary(parsed) if parsed else None,
+                }
+            )
+            raise
+        except ValidationError as error:
             outcome = "PROVIDER_SCHEMA"
+            diagnostic = schema_diagnostic(
+                "response_schema" if parsed is None else "action_schema",
+                error,
+                response_summary(parsed) if parsed else None,
+            )
             raise AgentError(
                 "PROVIDER_SCHEMA", "Provider response violates the expected schema."
             ) from None
@@ -331,6 +518,7 @@ class ChatModel[SettingsT: RequestSettings](ABC):
                     input_tokens=parsed.usage.prompt_tokens if parsed else None,
                     output_tokens=parsed.usage.completion_tokens if parsed else None,
                     estimated_cost_usd=cost,
+                    schema_diagnostic=diagnostic,
                 )
             )
 
@@ -344,25 +532,36 @@ class ChatModel[SettingsT: RequestSettings](ABC):
             raise AgentError("PROVIDER_REFUSAL", "The model refused this task.")
         if phase == "extract":
             if choice.finish_reason != "stop" or message.tool_calls or message.content is None:
-                raise AgentError("PROVIDER_SCHEMA", "Extraction requires a completed JSON message.")
-            return TripDraft.model_validate_json(message.content).model_dump_json(
-                exclude_unset=True
-            )
+                raise ProviderSchemaError("extraction_shape")
+            try:
+                return TripDraft.model_validate_json(message.content).model_dump_json(
+                    exclude_unset=True
+                )
+            except ValidationError as error:
+                raise ProviderSchemaError("extraction_fields", error) from None
         if choice.finish_reason != "tool_calls" or not message.tool_calls or message.content:
-            raise AgentError("PROVIDER_SCHEMA", "Decision requires native function calls only.")
+            raise ProviderSchemaError("decision_shape")
         finish = [call for call in message.tool_calls if call.function.name == "finish"]
         if finish:
             if len(message.tool_calls) != 1:
                 raise AgentError("MIXED_FINISH", "Finish cannot be combined with other tool calls.")
-            return FinishAction.model_validate_json(finish[0].function.arguments).model_dump_json()
-        return ToolAction(
-            kind="tools",
-            calls=tuple(
-                ToolCall(
-                    call_id=call.id,
-                    name=call.function.name,
-                    arguments=JsonObject.model_validate_json(call.function.arguments).root,
-                )
-                for call in message.tool_calls
-            ),
-        ).model_dump_json()
+            try:
+                return FinishAction.model_validate_json(
+                    finish[0].function.arguments
+                ).model_dump_json()
+            except ValidationError as error:
+                raise ProviderSchemaError("finish_arguments", error) from None
+        try:
+            return ToolAction(
+                kind="tools",
+                calls=tuple(
+                    ToolCall(
+                        call_id=call.id,
+                        name=call.function.name,
+                        arguments=JsonObject.model_validate_json(call.function.arguments).root,
+                    )
+                    for call in message.tool_calls
+                ),
+            ).model_dump_json()
+        except ValidationError as error:
+            raise ProviderSchemaError("tool_arguments", error) from None

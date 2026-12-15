@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import datetime
+from time import perf_counter
 from typing import Literal, TypedDict
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -22,6 +23,8 @@ from .agent_models import (
     RunState,
     SelectedCandidate,
     ToolAction,
+    ToolCall,
+    ToolExecutionRecord,
     TransientModelError,
     TripDraft,
     Usage,
@@ -30,7 +33,7 @@ from .agent_models import (
 )
 from .compliance import UnknownQuoteError, price_selection
 from .guidance import assess_candidate, verified_citations
-from .knowledge import PolicyKnowledge, PolicyRetriever
+from .knowledge import CitationReference, PolicyKnowledge, PolicyRetriever
 from .models import (
     CandidateSelection,
     Catalog,
@@ -150,6 +153,7 @@ class AgentSession:
                 action=None,
                 request=None,
                 usage=Usage(),
+                tool_executions=(),
                 error=None,
             )
             try:
@@ -175,6 +179,18 @@ class AgentSession:
             recommended_candidate_id=None,
             selected=None,
             error=AgentFailure(code=code, message=message),
+            tool_executions=tuple(
+                ToolExecutionRecord.model_validate(
+                    {
+                        **record.model_dump(),
+                        "outcome": "cancelled" if code == "CANCELLED" else "failed",
+                        "error_code": code,
+                    }
+                )
+                if record.outcome == "running"
+                else record
+                for record in self._current.tool_executions
+            ),
             events=self._event(self._current, "error", code),
         )
 
@@ -266,6 +282,28 @@ class AgentSession:
     def _after_decide(self, state: GraphState) -> Literal["tools", "finish"]:
         return "tools" if isinstance(state["run"].action, ToolAction) else "finish"
 
+    def _tool_record(
+        self, call: ToolCall, *, outcome: Literal["running", "rejected"], **details: object
+    ) -> ToolExecutionRecord:
+        return ToolExecutionRecord.model_validate(
+            {
+                "turn": self._current.revision,
+                "call_id": call.call_id,
+                "name": call.name
+                if call.name in ("search_flights", "search_hotels", "retrieve_policy")
+                else "unknown",
+                "outcome": outcome,
+                **details,
+            }
+        )
+
+    def _update_tool_record(self, **updates: object) -> None:
+        run = self._current
+        record = ToolExecutionRecord.model_validate(
+            {**run.tool_executions[-1].model_dump(), **updates}
+        )
+        self._save(run, tool_executions=(*run.tool_executions[:-1], record))
+
     async def _tools(self, state: GraphState) -> GraphState:
         run = state["run"]
         action, request = run.action, run.request
@@ -277,24 +315,57 @@ class AgentSession:
             raise AgentError("TOOL_CALL_LIMIT", "Tool batch exceeds remaining request budget.")
         seen = {observation.call_id for observation in run.observations}
         for call in action.calls:
-            if call.call_id in seen:
-                raise AgentError(
-                    "DUPLICATE_CALL_ID", "Each tool invocation needs a unique call ID."
+            started = perf_counter()
+            try:
+                if call.call_id in seen:
+                    raise AgentError(
+                        "DUPLICATE_CALL_ID", "Each tool invocation needs a unique call ID."
+                    )
+                seen.add(call.call_id)
+                self.tools.validate(call, request)
+            except AgentError as error:
+                record = self._tool_record(
+                    call,
+                    outcome="rejected",
+                    error_code=error.code,
+                    elapsed_ms=round((perf_counter() - started) * 1000, 3),
                 )
-            seen.add(call.call_id)
-            self.tools.validate(call, request)
+                self._save(self._current, tool_executions=(*self._current.tool_executions, record))
+                raise
         for call in action.calls:
             run = self._current
+            record = self._tool_record(
+                call,
+                outcome="running",
+                arguments=self.tools.diagnostic_arguments(call, request),
+            )
             self._save(
                 run,
                 usage=Usage(model_calls=run.usage.model_calls, tool_calls=run.usage.tool_calls + 1),
                 events=self._event(run, "tools", f"{call.call_id}:{call.name}"),
+                tool_executions=(*run.tool_executions, record),
             )
-            observation = await self.tools.execute(call, request, as_of=self.as_of)
-            if len(observation.quotes) > 50 or len(observation.evidence) > 6:
-                raise AgentError(
-                    "TOOL_OUTPUT_LIMIT", "Tool result exceeds its quote/evidence limit."
+            started = perf_counter()
+            try:
+                observation = await self.tools.execute(call, request, as_of=self.as_of)
+                if len(observation.quotes) > 50 or len(observation.evidence) > 6:
+                    raise AgentError(
+                        "TOOL_OUTPUT_LIMIT", "Tool result exceeds its quote/evidence limit."
+                    )
+                self._update_tool_record(
+                    outcome="ok",
+                    scope=observation.scope,
+                    quote_ids=tuple(quote.quote_id for quote in observation.quotes),
+                    citations=tuple(
+                        CitationReference(
+                            policy_id=item.policy_id, version=item.version, clause_id=item.clause_id
+                        )
+                        for item in observation.evidence
+                    ),
+                    retrieval_status=observation.retrieval_status,
                 )
+            finally:
+                self._update_tool_record(elapsed_ms=round((perf_counter() - started) * 1000, 3))
             run = self._current
             self._save(run, observations=(*run.observations, observation))
         return {"run": self._current}

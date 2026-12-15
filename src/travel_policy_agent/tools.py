@@ -2,7 +2,7 @@ import json
 from datetime import date, datetime
 from typing import Annotated
 
-from pydantic import Field, ValidationError
+from pydantic import Field, JsonValue, ValidationError
 
 from .agent_models import AgentError, ToolCall, ToolObservation
 from .knowledge import PolicyRetriever, PolicySearch
@@ -38,6 +38,12 @@ class ReadOnlyTools:
 
     def validate(self, call: ToolCall, request: TripRequest) -> None:
         self._scope(call, request)
+
+    def diagnostic_arguments(self, call: ToolCall, request: TripRequest) -> dict[str, JsonValue]:
+        arguments, _ = self._scope(call, request)
+        if isinstance(arguments, PolicySearch):
+            return {"query_redacted": True, "top_k": arguments.top_k}
+        return {key: str(value) for key, value in arguments.model_dump().items()}
 
     def _scope(
         self, call: ToolCall, request: TripRequest
